@@ -6,8 +6,8 @@
 
 mod common;
 
-use spock_engine::{Ending, Outcome, Report, Value};
-use spock_ir::{ActionId, Program, Temporal};
+use spock_engine::{Ending, Outcome, Report, State, Value};
+use spock_ir::{ActionId, Program, Temporal, TypeId};
 
 use common::{check_both, check_unvalidated, load};
 
@@ -449,4 +449,260 @@ model m {
     let report = check_both(&load(spec, "m"));
     assert!(matches!(report.outcome, Outcome::TemporalViolated { .. }));
     assert_eq!(report.distinct, 3);
+}
+
+#[test]
+fn weak_fairness_defers_witnesses_to_keep_starvation_lasso_short() {
+    // Three processes contend for one lock with weak fairness on acquire and release.
+    // Fixing a witness up front for each fairness clause produces a long detour; deferring
+    // witnesses skips clauses already disabled at the entry state and yields the 4-state
+    // lasso where `b` repeatedly acquires and releases the lock while `a` waits.
+    let source = r#"
+type Proc;
+type Pc =
+    | Idle
+    | Waiting
+    | Critical;
+
+struct State {
+    pc: Map<Proc, Pc>,
+    lock: Option<Proc>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            pc: { p -> Idle for p: Proc },
+            lock: None,
+        }
+    }
+
+    action request(self, p: Proc) -> State {
+        require self.pc[p] == Idle;
+        Self { ..self, pc: self.pc.update(p, Waiting) }
+    }
+
+    action acquire(self, p: Proc) -> State {
+        require self.pc[p] == Waiting && self.lock == None;
+        Self { pc: self.pc.update(p, Critical), lock: Some(p) }
+    }
+
+    action release(self, p: Proc) -> State {
+        require self.pc[p] == Critical;
+        Self { pc: self.pc.update(p, Idle), lock: None }
+    }
+
+    action next(self) -> State {
+        any p: Proc { any { self.request(p), self.acquire(p), self.release(p) } }
+    }
+
+    fn starvation_free() -> Temporal {
+        all p: Proc {
+            leads_to(fn(s: State) { s.pc[p] == Waiting }, fn(s: State) { s.pc[p] == Critical })
+        }
+    }
+}
+
+model three_procs {
+    type Proc = {a, b, c};
+    init = State::init;
+    next = State::next;
+    fairness = [
+        all p: Proc { weakly_fair(fn(s: State) { s.acquire(p) }) },
+        all p: Proc { weakly_fair(fn(s: State) { s.release(p) }) },
+    ];
+    properties = [State::starvation_free];
+}
+"#;
+    let program = load(source, "three_procs");
+    let report = check_both(&program);
+    let Outcome::TemporalViolated { trace, ending: Ending::Back { to, step }, .. } =
+        &report.outcome
+    else {
+        panic!("not a looping violation: {:?}", report.outcome);
+    };
+    let proc_ty =
+        TypeId(program.types.iter().position(|t| t.name == "Proc").expect("Proc type") as u32);
+    let (a, b) = (Value::Atom(proc_ty, 0), Value::Atom(proc_ty, 1));
+    let step_of = |s: &State| {
+        let action = s.action.expect("a step").index();
+        (program.actions[action].name.as_str(), s.args.clone())
+    };
+    assert_eq!(trace.len(), 4);
+    assert_eq!(*to, 1);
+    assert_eq!(trace[0].action, None);
+    let actions: Vec<_> = trace[1..].iter().map(step_of).collect();
+    assert_eq!(
+        actions,
+        [
+            ("State::request", vec![a]),
+            ("State::request", vec![b.clone()]),
+            ("State::acquire", vec![b.clone()]),
+        ]
+    );
+    assert_eq!(step_of(step), ("State::release", vec![b]));
+    assert_eq!(step.fields, trace[1].fields);
+}
+
+#[test]
+fn weak_fairness_prefers_closer_taken_edge_over_detour_disabled_state() {
+    // `tick` is taken immediately on the 2-state loop `0 <-> 1`, while its only disabled
+    // state (`3`) lies on a longer detour `0 -> 2 -> 3 -> 0`. Choosing whichever witness is
+    // closer keeps the short cycle instead of detouring to the disabled state.
+    let source = r#"
+struct State { x: Int }
+
+impl State {
+    action init() -> State { State { x: 0 } }
+    action tick(self) -> State {
+        require self.x != 3;
+        Self { x: if self.x == 0 { 1 } else { 0 } }
+    }
+    action detour(self) -> State {
+        require self.x == 0 || self.x == 2;
+        Self { x: if self.x == 0 { 2 } else { 3 } }
+    }
+    action back(self) -> State {
+        require self.x == 3;
+        Self { x: 0 }
+    }
+    action next(self) -> State { any { self.tick(), self.detour(), self.back() } }
+    fn reaches_four() -> Temporal { eventually(fn(s: State) { s.x == 4 }) }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    fairness = [weakly_fair(State::tick)];
+    properties = [State::reaches_four];
+}
+"#;
+    let report = check_both(&load(source, "m"));
+    assert_eq!(lasso(&report), (vec![0, 1], 0));
+}
+
+#[test]
+fn figure_eight_lasso_keeps_both_loops_through_shared_state() {
+    // Inside the violating component `{0, 1, 2}`, `left` is enabled at `0` and `2` (via a
+    // step to the accepting target `3`) and taken only on `0 -> 1`, while `right` is enabled
+    // at `0` and `1` and taken only on `0 -> 2`. Neither loop alone is fair, so the lasso
+    // must keep the full figure-eight `[0, 1, 0, 2]` without collapsing the shared state `0`.
+    let source = r#"
+struct State { x: Int }
+
+impl State {
+    action init() -> State { State { x: 0 } }
+    action left(self) -> State {
+        require self.x == 0 || self.x == 2;
+        Self { x: if self.x == 0 { 1 } else { 3 } }
+    }
+    action right(self) -> State {
+        require self.x == 0 || self.x == 1;
+        Self { x: if self.x == 0 { 2 } else { 3 } }
+    }
+    action back(self) -> State {
+        require self.x == 1 || self.x == 2;
+        Self { x: 0 }
+    }
+    action next(self) -> State { any { self.left(), self.right(), self.back() } }
+    fn reaches_three() -> Temporal { eventually(fn(s: State) { s.x == 3 }) }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    fairness = [weakly_fair(State::left), weakly_fair(State::right)];
+    properties = [State::reaches_three];
+}
+"#;
+    let report = check_both(&load(source, "m"));
+    assert_eq!(lasso(&report), (vec![0, 1, 0, 2], 0));
+}
+
+#[test]
+fn strong_fairness_defers_taken_witness_until_closed_cycle_needs_it() {
+    // `work` has a taken edge `2 -> 3` inside the component `{0, 1, 2, 3}`, but the short
+    // cycle `0 <-> 1` never visits state `2` where `work` is enabled, so it is already fair
+    // without detouring through `2 -> 3`.
+    let avoided = r#"
+struct State { x: Int }
+
+impl State {
+    action init() -> State { State { x: 0 } }
+    action flip(self) -> State {
+        require self.x == 0 || self.x == 1;
+        Self { x: 1 - self.x }
+    }
+    action enter(self) -> State {
+        require self.x == 1;
+        Self { x: 2 }
+    }
+    action work(self) -> State {
+        require self.x == 2;
+        Self { x: 3 }
+    }
+    action leave(self) -> State {
+        require self.x == 3;
+        Self { x: 0 }
+    }
+    action next(self) -> State {
+        any { self.flip(), self.enter(), self.work(), self.leave() }
+    }
+    fn reaches_four() -> Temporal { eventually(fn(s: State) { s.x == 4 }) }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    fairness = [weakly_fair(State::flip), strongly_fair(State::work)];
+    properties = [State::reaches_four];
+}
+"#;
+    let report = check_both(&load(avoided, "m"));
+    assert_eq!(lasso(&report), (vec![0, 1], 0));
+
+    // When the shortest closing leg `1 -> 2 -> 0` passes through state `2` where the
+    // strongly fair action `serve` is enabled, the lasso must extend to take `serve` (`2 -> 3`)
+    // rather than closing via `bypass` (`2 -> 0`).
+    let triggered = r#"
+struct State { x: Int }
+
+impl State {
+    action init() -> State { State { x: 0 } }
+    action step(self) -> State {
+        require self.x == 0;
+        Self { x: 1 }
+    }
+    action to_gate(self) -> State {
+        require self.x == 1;
+        Self { x: 2 }
+    }
+    action bypass(self) -> State {
+        require self.x == 2;
+        Self { x: 0 }
+    }
+    action serve(self) -> State {
+        require self.x == 2;
+        Self { x: 3 }
+    }
+    action finish_serve(self) -> State {
+        require self.x == 3;
+        Self { x: 0 }
+    }
+    action next(self) -> State {
+        any { self.step(), self.to_gate(), self.bypass(), self.serve(), self.finish_serve() }
+    }
+    fn reaches_four() -> Temporal { eventually(fn(s: State) { s.x == 4 }) }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    fairness = [weakly_fair(State::step), strongly_fair(State::serve)];
+    properties = [State::reaches_four];
+}
+"#;
+    let report = check_both(&load(triggered, "m"));
+    assert_eq!(lasso(&report), (vec![0, 1, 2, 3], 0));
 }
